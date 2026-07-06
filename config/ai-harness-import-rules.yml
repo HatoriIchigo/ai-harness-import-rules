@@ -1,0 +1,34 @@
+# ai-harness-import-rules 設定ファイル
+# 配置先: <プロジェクトルート>/.claude/harness/config/ai-harness-import-rules.yml
+# 書き込み系ツール（Write / Edit / MultiEdit）の PostToolUse で、書き込んだソースの直接 import を
+# tree-sitter で AST 解析し、実ファイルパスへ解決したうえで deny / force 規約に反したら deny（exit 2）する。
+
+imports:
+  # モジュール表記（Python の a.b.c、Java の com.foo.Bar 等）を解決する起点。リポジトリルート相対。
+  # 省略時はリポジトリルート直下を起点にする。複数指定した場合は順に探索する。
+  source_roots:
+    - src/main/python
+    - src/main/java
+
+  # TypeScript の path alias（プレフィックス → 置換）。任意。相対 import と bare import 以外の解決に使う。
+  aliases:
+    "@/": src/main/ts/
+
+  # 検査エントリ。書き込んだファイルが pattern にマッチしたら（先頭優先）そのエントリを適用する。
+  rules:
+    - pattern: "src/main/python/**/layer/*.py"
+      deny:                                          # これらに解決される import があれば deny
+        - "src/main/python/**/repository/*.py"
+        - "src/main/python/**/layer/*.py"            # 同じ layer 同士の import も禁止
+      force:                                         # 解決先ファイル数(distinct)を回数条件で判定
+        - "src/main/python/**/service/*.py"          # 修飾子なし = 1 ファイル以上
+        - "src/main/python/**/util/*.py:1"           # ちょうど 1 ファイル
+        - "src/main/python/**/util/*.py:2-"          # 2 ファイル以上
+        - "src/main/python/**/util/*.py:2-4"         # 2〜4 ファイル
+
+# メモ:
+#   - deny / force のパターンは「import される側（解決先ファイル）」の glob。pattern は「書き込む側」の glob。
+#   - 回数修飾子 :N / :N- / :N-M は force のみ。deny に付けると設定エラー（フェイルクローズ）。
+#   - 外部ライブラリ・標準ライブラリ等、実ファイルへ解決できない import は数えない（対象外）。
+#   - 対応言語は C/C++・Python・Java・TypeScript。それ以外の拡張子は対象外＝許可。
+#   - 設定が不正／有効エントリ無しの場合は対応言語のソース書き込みを全 deny（フェイルクローズ）。
