@@ -20,6 +20,9 @@ public sealed class ImportRulesPlugin : PluginBase
 {
     public override string PluginName => "ai-harness-import-rules";
 
+    public override string Description =>
+        "AST 解析で import を実ファイルへ解決し、依存規約（deny／force）を強制する";
+
     public override IReadOnlyList<string> Events => new[] { "PostToolUse" };
 
     public override string ConfigName => "ai-harness-import-rules.yml";
