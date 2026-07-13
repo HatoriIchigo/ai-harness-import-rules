@@ -70,6 +70,25 @@ imports:
 - **フェイルクローズ**: `imports` 未設定／`rules` が未設定・空／`deny` に回数修飾子／`force` の回数範囲不正（min > max）／`deny`・`force` いずれも無いエントリ、があると対応言語のソース書き込みを **全て deny**。エラー内容は reason に列挙される。
 - テスト等を検査対象外にしたい場合は `pattern` に含めなければよい（3 で許可）。
 
+## 能動スキャン（`ai-harness-main --fire`）
+
+hook は書き込みごとに 1 ファイルを検査する。これに対し `--fire` はプロジェクトの**既存ツリー全体**を一括点検する。`pattern` に合致する全ソースの import を解決し、`deny` / `force` に違反するファイルがあれば **exit 2**（検出）。適用する規則は hook と同じ（複数マッチは先頭優先）。
+
+hook のゲートではないため、exit 2 は書き込みの差し戻しではなく**スキャン結果のレポート**（CI 等で扱えるようコマンドの終了コードへ反映される）。設定が使用不可なら検査対象・規則を決められないため、hook と同じくフェイルクローズで exit 2。
+
+```yaml
+fire:
+  gitignore: true
+  exclude:
+    - .git
+    - node_modules
+```
+
+- `exclude` … 一致するディレクトリを**部分木ごと**枝刈りし、一致するファイルも走査から外す。`pattern` と同じ glob（`**` / `*` / `?`）。フルパスと各 `/` 区切りサフィックスに照合されるため、名前指定（`node_modules`）・パス指定（`.claude/harness`）・glob（`"**/dist"`）のいずれも書ける。
+- `gitignore` … `true` で、git が無視する（未追跡かつ ignore の）ファイル／ディレクトリも走査から外す。各階層の `.gitignore`・否定（`!`）・`core.excludesFile`・`.git/info/exclude` を尊重する（git に問い合わせる）。git 未導入・非リポジトリなら警告して無効化し、スキャンは継続。既定は `false`。
+- import 解決の基準ルートは、hook の `cwd` に代えて**スキャン対象のプロジェクトルート**（`source_roots` はこれを起点に解く）。`exclude` / `gitignore` で走査から外したファイルも、**import される側**としては解決対象になる（規則の判定は import 元ファイルの単位）。
+- 読めない／解析できないファイルは警告ログを出してスキップする（違反として扱わない）。
+
 ## エンジン
 
 [TreeSitter.DotNet](https://www.nuget.org/packages/TreeSitter.DotNet)（tree-sitter の .NET バインディング）を使用。ネイティブ grammar（`tree-sitter-*.dll`）は host（ai-harness-main）のリリースに同梱され、host が起動時にフルパスで事前ロードして解決する。ai-harness-constants / ai-harness-file-rules と同じエンジン。
@@ -100,12 +119,13 @@ cp ai-harness-import-rules/config/ai-harness-import-rules.yml  <プロジェク�
 ai-harness-import-rules/
 ├── README.md
 ├── config/
-│   └── ai-harness-import-rules.yml   ルールの定義（配置元）
+│   └── ai-harness-import-rules.yml   ルール・fire の定義（配置元）
 └── ai-harness-import-rules/
     ├── ai-harness-import-rules.csproj
-    ├── ImportRulesPlugin.cs          PostToolUse の発火・判定・reason 生成
+    ├── ImportRulesPlugin.cs          PostToolUse の発火・能動スキャン・判定・reason 生成
     ├── ImportRulesConfig.cs          設定の解釈とバリデーション（回数修飾子の解釈を含む）
     ├── ImportExtractor.cs            tree-sitter で import 参照を抽出
     ├── ImportResolver.cs             import 参照を実ファイルパスへ解決
+    ├── FireScanner.cs                能動スキャンの走査（fire.exclude / fire.gitignore）
     └── GlobMatcher.cs                ** 対応の glob 一致（他プラグインと同一）
 ```

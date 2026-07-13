@@ -15,6 +15,9 @@ namespace ai_harness_import_rules;
 ///   3. どの pattern にもマッチせず    → 許可（管理対象外）
 ///
 /// 対応言語は C/C++・Python・Java・TypeScript。それ以外の拡張子は対象外＝許可。
+///
+/// hook とは別に、<c>ai-harness-main --fire</c> の能動スキャン（<see cref="Fire"/>）で既存ツリー全体を
+/// 一括点検できる（走査範囲は設定 <c>fire.exclude</c> / <c>fire.gitignore</c> で絞る）。
 /// </summary>
 public sealed class ImportRulesPlugin : PluginBase
 {
@@ -113,74 +116,18 @@ public sealed class ImportRulesPlugin : PluginBase
             yield break;
         }
 
-        string? source = null;
-        string? readError = null;
-        try
+        var logs = new List<LogEntry>();
+        var resolved = ResolveImports(filePath, languageId, repoRoot, config, logs);
+        foreach (var log in logs)
         {
-            source = File.ReadAllText(filePath);
+            yield return log;
         }
-        catch (Exception e)
+        if (resolved is null)
         {
-            readError = $"ファイルを読めないため検査スキップ: {filePath} ({e.GetType().Name})";
-        }
-        if (readError is not null)
-        {
-            yield return LogEntry.Warning(readError);
-            yield break;
+            yield break; // 読み込み・AST 解析に失敗（理由は logs 済み）。検査せず許可。
         }
 
-        IReadOnlyList<RawImport> imports;
-        string? analyzeError = null;
-        try
-        {
-            imports = ImportExtractor.Extract(languageId, source!);
-        }
-        catch (Exception e)
-        {
-            analyzeError = $"AST 解析に失敗（{languageId}）: {filePath} ({e.GetType().Name}: {e.Message})";
-            imports = Array.Empty<RawImport>();
-        }
-        if (analyzeError is not null)
-        {
-            yield return LogEntry.Error(analyzeError);
-            yield break;
-        }
-
-        var fileAbs = Path.GetFullPath(filePath);
-        var rootAbs = Path.GetFullPath(repoRoot);
-        var selfRel = ToRepoRelative(fileAbs, rootAbs);
-
-        var resolved = new List<ResolvedImport>();
-        foreach (var imp in imports)
-        {
-            IReadOnlyList<ResolvedImport> hits;
-            string? resolveError = null;
-            try
-            {
-                hits = ImportResolver.Resolve(
-                    languageId, imp, fileAbs, rootAbs, config.SourceRoots, config.Aliases);
-            }
-            catch (Exception e)
-            {
-                hits = Array.Empty<ResolvedImport>();
-                resolveError = $"import 解決に失敗（{imp.Spec}）: {e.GetType().Name}";
-            }
-            if (resolveError is not null)
-            {
-                yield return LogEntry.Warning(resolveError);
-                continue;
-            }
-            foreach (var hit in hits)
-            {
-                if (!string.Equals(hit.Path, selfRel, StringComparison.OrdinalIgnoreCase))
-                {
-                    resolved.Add(hit);
-                }
-            }
-        }
-
-        var rule2 = matched;
-        var violations = Evaluate(rule2, resolved);
+        var violations = Evaluate(matched, resolved);
 
         if (violations.Count == 0)
         {
@@ -194,6 +141,196 @@ public sealed class ImportRulesPlugin : PluginBase
         }
         result.ExitCode = 2;
         result.Reason = BuildViolationReason(filePath, violations);
+    }
+
+    /// <summary>
+    /// 能動スキャン。<c>ai-harness-main --fire</c> から起動され、<paramref name="projectRoot"/> 配下を走査して、
+    /// <c>rules</c> の <c>pattern</c> に合致する全ソースの import を解決し、deny／force に違反するファイルが
+    /// あれば exit 2（検出）。走査対象は <c>fire.exclude</c>／<c>fire.gitignore</c> で絞る。
+    ///
+    /// hook（<see cref="Action"/>）が書き込みごとに 1 ファイルを検査するのに対し、こちらは既存ツリー全体を
+    /// 一括点検する。hook のゲートではないため、非 0 は「差し戻し」ではなく検出結果のレポート表示。
+    /// import 解決の基準ルートは、<see cref="Action"/> の <c>cwd</c> に代えて <paramref name="projectRoot"/>。
+    /// </summary>
+    public override IEnumerable<LogEntry> Fire(string projectRoot, PluginResult result)
+    {
+        var config = ImportRulesConfig.Parse(Config);
+
+        // 設定が使えなければ検査対象・規則を決められない（Action と同じフェイルクローズ）。
+        if (!config.IsUsable)
+        {
+            yield return LogEntry.Warning("設定が使用不可のためスキャンできない（フェイルクローズ）");
+            result.ExitCode = 2;
+            result.Reason = BuildFireConfigErrorReason(config.Errors);
+            yield break;
+        }
+
+        var options = FireScanner.ReadOptions(Config);
+        yield return LogEntry.Info(
+            $"import スキャン開始 root={projectRoot} 除外パターン=[{string.Join(", ", options.Exclude)}] gitignore={options.Gitignore}");
+
+        var scan = FireScanner.Collect(projectRoot, options);
+        if (scan.Warning is { } warning)
+        {
+            yield return LogEntry.Warning(warning);
+        }
+
+        var targets = SelectTargets(scan.Files, config);
+        yield return LogEntry.Debug($"検査対象ファイル数: {targets.Count}（走査 {scan.Files.Count} 件）");
+
+        var findings = new List<FileFinding>();
+        foreach (var target in targets)
+        {
+            var logs = new List<LogEntry>();
+            var resolved = ResolveImports(target.Path, target.LanguageId, projectRoot, config, logs);
+            foreach (var log in logs)
+            {
+                yield return log;
+            }
+            if (resolved is null)
+            {
+                continue;
+            }
+
+            var violations = Evaluate(target.Rule, resolved);
+            if (violations.Count == 0)
+            {
+                continue;
+            }
+            yield return LogEntry.Warning($"import 規約違反 {violations.Count} 件: {target.Path}");
+            findings.Add(new FileFinding(target.Path, violations));
+        }
+
+        if (findings.Count == 0)
+        {
+            yield return LogEntry.Info("import 規約に違反するファイルは見つからない");
+            yield break; // ExitCode 0（問題なし）のまま
+        }
+
+        yield return LogEntry.Warning($"import 規約に違反するファイルを {findings.Count} 件検出");
+        result.ExitCode = 2;
+        result.Reason = BuildFireReason(findings);
+    }
+
+    /// <summary>
+    /// 走査したファイルから検査対象を選ぶ。<see cref="Action"/> の判定順と同じく、対応言語のソースで、
+    /// pattern に合致するもの（複数マッチは先頭優先）だけを、適用する規則とともに残す。
+    /// </summary>
+    private static List<FireTarget> SelectTargets(IReadOnlyList<string> files, ImportRulesConfig config)
+    {
+        var targets = new List<FireTarget>();
+        foreach (var file in files)
+        {
+            if (!TryGetLanguageId(file, out var languageId))
+            {
+                continue; // 対応言語外（.md 等）は対象外
+            }
+            foreach (var rule in config.Rules)
+            {
+                if (GlobMatcher.IsMatch(rule.Pattern, file))
+                {
+                    targets.Add(new FireTarget(file, languageId, rule));
+                    break; // 先頭優先
+                }
+            }
+        }
+        return targets;
+    }
+
+    /// <summary>
+    /// 1 ファイルの import を抽出し、実ファイルパスへ解決する（自ファイルへの解決は除く）。
+    /// <see cref="Action"/> と <see cref="Fire"/> の共通処理。読み込み・AST 解析に失敗したら null（検査不能）。
+    /// ログは <paramref name="logs"/> に積み、呼び出し側が yield する。
+    /// </summary>
+    /// <param name="filePath">検査するファイル（絶対パス）。</param>
+    /// <param name="languageId">tree-sitter の言語 id。</param>
+    /// <param name="repoRoot">import 解決の基準ルート（hook は cwd、スキャンは projectRoot）。</param>
+    private static List<ResolvedImport>? ResolveImports(
+        string filePath, string languageId, string repoRoot, ImportRulesConfig config, List<LogEntry> logs)
+    {
+        string source;
+        try
+        {
+            source = File.ReadAllText(filePath);
+        }
+        catch (Exception e)
+        {
+            logs.Add(LogEntry.Warning($"ファイルを読めないため検査スキップ: {filePath} ({e.GetType().Name})"));
+            return null;
+        }
+
+        IReadOnlyList<RawImport> imports;
+        try
+        {
+            imports = ImportExtractor.Extract(languageId, source);
+        }
+        catch (Exception e)
+        {
+            logs.Add(LogEntry.Error($"AST 解析に失敗（{languageId}）: {filePath} ({e.GetType().Name}: {e.Message})"));
+            return null;
+        }
+
+        var fileAbs = Path.GetFullPath(filePath);
+        var rootAbs = Path.GetFullPath(repoRoot);
+        var selfRel = ToRepoRelative(fileAbs, rootAbs);
+
+        var resolved = new List<ResolvedImport>();
+        foreach (var imp in imports)
+        {
+            IReadOnlyList<ResolvedImport> hits;
+            try
+            {
+                hits = ImportResolver.Resolve(
+                    languageId, imp, fileAbs, rootAbs, config.SourceRoots, config.Aliases);
+            }
+            catch (Exception e)
+            {
+                logs.Add(LogEntry.Warning($"import 解決に失敗（{imp.Spec}）: {e.GetType().Name}"));
+                continue;
+            }
+            foreach (var hit in hits)
+            {
+                if (!string.Equals(hit.Path, selfRel, StringComparison.OrdinalIgnoreCase))
+                {
+                    resolved.Add(hit);
+                }
+            }
+        }
+        return resolved;
+    }
+
+    /// <summary>検査対象 1 件（パス・解析に使う言語 ID・適用する規則）。</summary>
+    private readonly record struct FireTarget(string Path, string LanguageId, ImportRule Rule);
+
+    /// <summary>スキャンで違反が見つかったファイル 1 件。</summary>
+    private readonly record struct FileFinding(string Path, IReadOnlyList<string> Violations);
+
+    /// <summary>reason に列挙する違反ファイルの最大件数と、1 ファイルあたりの違反の最大件数。</summary>
+    private const int MaxReportedFiles = 50;
+    private const int MaxReportedPerFile = 5;
+
+    private static string BuildFireReason(IReadOnlyList<FileFinding> findings)
+    {
+        var sb = new StringBuilder();
+        sb.Append("import 依存規約に違反しているファイルが ").Append(findings.Count).Append(" 件あります:\n");
+        foreach (var finding in findings.Take(MaxReportedFiles))
+        {
+            sb.Append("- ").Append(finding.Path).Append('\n');
+            foreach (var violation in finding.Violations.Take(MaxReportedPerFile))
+            {
+                sb.Append("    - ").Append(violation).Append('\n');
+            }
+            if (finding.Violations.Count > MaxReportedPerFile)
+            {
+                sb.Append("    - …ほか ").Append(finding.Violations.Count - MaxReportedPerFile).Append(" 件\n");
+            }
+        }
+        if (findings.Count > MaxReportedFiles)
+        {
+            sb.Append("- …ほか ").Append(findings.Count - MaxReportedFiles).Append(" ファイル\n");
+        }
+        sb.Append("\nルールに沿うよう import を修正してください。");
+        return sb.ToString();
     }
 
     /// <summary>deny / force を評価し違反リストを構築する。</summary>
@@ -242,10 +379,18 @@ public sealed class ImportRulesPlugin : PluginBase
         return $"{force.Min}〜{force.Max} ファイル";
     }
 
-    private static string BuildConfigErrorReason(IReadOnlyList<string> errors)
+    /// <summary>hook（<see cref="Action"/>）の設定エラー reason。deny＝書き込みの差し戻し。</summary>
+    private static string BuildConfigErrorReason(IReadOnlyList<string> errors) =>
+        BuildConfigErrorReason(errors, "ソースファイルの書き込みをブロックしました（フェイルクローズ）");
+
+    /// <summary>能動スキャン（<see cref="Fire"/>）の設定エラー reason。書き込みのゲートではないため文言を分ける。</summary>
+    private static string BuildFireConfigErrorReason(IReadOnlyList<string> errors) =>
+        BuildConfigErrorReason(errors, "スキャンを実行できません（フェイルクローズ）");
+
+    private static string BuildConfigErrorReason(IReadOnlyList<string> errors, string headline)
     {
         var sb = new StringBuilder();
-        sb.Append("ai-harness-import-rules の設定が不正なため、ソースファイルの書き込みをブロックしました（フェイルクローズ）。\n");
+        sb.Append("ai-harness-import-rules の設定が不正なため、").Append(headline).Append("。\n");
         sb.Append("ai-harness-import-rules.yml を修正してください:\n- ");
         sb.Append(string.Join("\n- ", errors));
         return sb.ToString();
