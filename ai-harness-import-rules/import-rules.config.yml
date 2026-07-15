@@ -1,0 +1,16 @@
+# ai-harness-import-rules 設定ファイル（有効化時に自動生成された雛形）。
+# 既定のエントリはどのファイルにもマッチしないプレースホルダ＝実質何も強制しません。
+# 依存規約を課すには source_roots / aliases と rules（pattern / deny / force）を実プロジェクトに
+# 合わせて書き換えてください。
+# （imports.rules を空にする、または deny・force を持たないと有効エントリが無い＝フェイルクローズになります。）
+imports:
+  # source_roots:            # モジュール表記の解決起点（リポジトリルート相対）
+  #   - src/main
+  # aliases:                 # TypeScript の path alias
+  #   "@/": src/main/ts/
+  rules:
+    - pattern: "__ai_harness_placeholder__/**"
+      deny:
+        - "__ai_harness_placeholder__/**/*.__disabled__"
+      # force:
+      #   - "src/main/service/*.py:1-"
