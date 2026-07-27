@@ -14,3 +14,11 @@ imports:
         - "__ai_harness_placeholder__/**/*.__disabled__"
       # force:
       #   - "src/main/service/*.py:1-"
+
+# ai-harness-main --fire での能動スキャン設定（hook には影響しない）。
+# exclude に一致するディレクトリは部分木ごと、一致するファイルは走査から外す。
+# gitignore: true で git が無視するパスも外す。省略すると「除外なし・gitignore 無効」。
+fire:
+  gitignore: true
+  exclude:
+    - .git
