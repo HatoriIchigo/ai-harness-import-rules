@@ -7,6 +7,8 @@
     <LangVersion>latest</LangVersion>
     <RootNamespace>ai_harness_import_rules</RootNamespace>
     <AssemblyName>ai-harness-import-rules</AssemblyName>
+    <Version>0.1.0</Version>
+    <InformationalVersion>0.1.0</InformationalVersion>
     <!-- NuGet 依存（TreeSitter.DotNet）は lib/ へ同梱する必要があるため出力へコピーする。 -->
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
   </PropertyGroup>
@@ -24,7 +26,9 @@
 
   <!-- .claude/rules へ配布する rule（CopyRule）と、有効化時に無ければ置くデフォルト設定（CopyDefaultConfig）。 -->
   <ItemGroup>
-    <EmbeddedResource Include="import-rules.rule.md" />
+    <EmbeddedResource Include="../resources/rules/import-rules.rule.md">
+      <LogicalName>rules/import-rules.rule.md</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="import-rules.config.yml" />
   </ItemGroup>
 
